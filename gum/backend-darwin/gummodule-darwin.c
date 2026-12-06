@@ -98,6 +98,12 @@ static void gum_native_module_enumerate_exports_with_prefix (
 static void gum_enumerate_exports_with_prefix (
     GumEnumerateExportsContext * ctx, const gchar * darwin_prefix,
     const gchar * prefix);
+static void gum_enumerate_reexported_exports (
+    GumEnumerateExportsContext * ctx, const gchar * darwin_prefix,
+    const gchar * prefix);
+static void gum_enumerate_exports_of_reexports (
+    GumEnumerateExportsContext * ctx, GumMachoModule * module,
+    GHashTable * visited, const gchar * darwin_prefix, const gchar * prefix);
 static gboolean gum_emit_export (const GumMachoExportDetails * details,
     gpointer user_data);
 static void gum_native_module_enumerate_symbols (GumModule * module,
@@ -479,25 +485,10 @@ gum_native_module_enumerate_exports (GumModule * module,
   {
     gum_macho_module_enumerate_exports (ctx.module, gum_emit_export, &ctx);
 
-    if (gum_macho_module_get_lacks_exports_for_reexports (ctx.module))
+    if (ctx.carry_on &&
+        gum_macho_module_get_lacks_exports_for_reexports (ctx.module))
     {
-      GPtrArray * reexports = ctx.module->reexports;
-      guint i;
-
-      for (i = 0; ctx.carry_on && i != reexports->len; i++)
-      {
-        GumMachoModule * reexport;
-
-        reexport = gum_darwin_module_resolver_find_macho_module_by_name (
-            ctx.resolver, g_ptr_array_index (reexports, i));
-        if (reexport != NULL)
-        {
-          ctx.module = reexport;
-          gum_macho_module_enumerate_exports (reexport, gum_emit_export, &ctx);
-
-          g_object_unref (reexport);
-        }
-      }
+      gum_enumerate_reexported_exports (&ctx, NULL, NULL);
     }
   }
 }
@@ -530,23 +521,7 @@ gum_native_module_enumerate_exports_with_prefix (GumModule * module,
   if (ctx.carry_on &&
       gum_macho_module_get_lacks_exports_for_reexports (ctx.module))
   {
-    GPtrArray * reexports = ctx.module->reexports;
-    guint i;
-
-    for (i = 0; ctx.carry_on && i != reexports->len; i++)
-    {
-      GumMachoModule * reexport;
-
-      reexport = gum_darwin_module_resolver_find_macho_module_by_name (
-          ctx.resolver, g_ptr_array_index (reexports, i));
-      if (reexport != NULL)
-      {
-        ctx.module = reexport;
-        gum_enumerate_exports_with_prefix (&ctx, darwin_prefix, prefix);
-
-        g_object_unref (reexport);
-      }
-    }
+    gum_enumerate_reexported_exports (&ctx, darwin_prefix, prefix);
   }
 
   g_free (darwin_prefix);
@@ -568,6 +543,68 @@ gum_enumerate_exports_with_prefix (GumEnumerateExportsContext * ctx,
 
   gum_macho_module_enumerate_exports_with_prefix (ctx->module, prefix,
       gum_emit_export, ctx);
+}
+
+/*
+ * Follows LC_REEXPORT_DYLIB chains to any depth, visiting each library once,
+ * as e.g. on the iOS Simulator libSystem's exports are several such hops away
+ * from it. With a NULL prefix all exports are emitted.
+ */
+static void
+gum_enumerate_reexported_exports (GumEnumerateExportsContext * ctx,
+                                  const gchar * darwin_prefix,
+                                  const gchar * prefix)
+{
+  GHashTable * visited;
+
+  visited = g_hash_table_new_full (NULL, NULL, g_object_unref, NULL);
+  g_hash_table_add (visited, g_object_ref (ctx->module));
+
+  gum_enumerate_exports_of_reexports (ctx, ctx->module, visited, darwin_prefix,
+      prefix);
+
+  g_hash_table_unref (visited);
+}
+
+static void
+gum_enumerate_exports_of_reexports (GumEnumerateExportsContext * ctx,
+                                    GumMachoModule * module,
+                                    GHashTable * visited,
+                                    const gchar * darwin_prefix,
+                                    const gchar * prefix)
+{
+  GPtrArray * reexports = module->reexports;
+  guint i;
+
+  for (i = 0; ctx->carry_on && i != reexports->len; i++)
+  {
+    GumMachoModule * reexport;
+
+    reexport = gum_darwin_module_resolver_find_macho_module_by_name (
+        ctx->resolver, g_ptr_array_index (reexports, i));
+    if (reexport == NULL)
+      continue;
+
+    if (!g_hash_table_contains (visited, reexport))
+    {
+      g_hash_table_add (visited, g_object_ref (reexport));
+
+      ctx->module = reexport;
+      if (prefix != NULL)
+        gum_enumerate_exports_with_prefix (ctx, darwin_prefix, prefix);
+      else
+        gum_macho_module_enumerate_exports (reexport, gum_emit_export, ctx);
+
+      if (ctx->carry_on &&
+          gum_macho_module_get_lacks_exports_for_reexports (reexport))
+      {
+        gum_enumerate_exports_of_reexports (ctx, reexport, visited,
+            darwin_prefix, prefix);
+      }
+    }
+
+    g_object_unref (reexport);
+  }
 }
 
 static gboolean
