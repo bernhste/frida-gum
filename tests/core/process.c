@@ -103,6 +103,7 @@ TESTLIST_BEGIN (process)
   TESTENTRY (darwin_module_exports_should_support_dyld)
   TESTENTRY (darwin_libsystem_exports_should_contain_chkstk)
   TESTENTRY (darwin_module_resolver_should_resolve_chkstk)
+  TESTENTRY (darwin_libsystem_exports_should_include_nested_reexports)
   TESTENTRY (darwin_function_range_starts_at_each_text_symbol)
 #endif
 #if defined (HAVE_WINDOWS) || defined (HAVE_DARWIN)
@@ -1722,6 +1723,41 @@ TESTCASE (darwin_module_resolver_should_resolve_chkstk)
 
   g_object_unref (libsystem);
   g_object_unref (resolver);
+}
+
+TESTCASE (darwin_libsystem_exports_should_include_nested_reexports)
+{
+  /*
+   * On the iOS Simulator these are several LC_REEXPORT_DYLIB hops away from
+   * libSystem, e.g. through libsystem_sim_pthread.
+   */
+  const gchar * names[] = {
+    "pthread_exit",
+    "pthread_from_mach_thread_np",
+    "pthread_setname_np",
+    "_exit",
+  };
+  GumModule * libsystem;
+  guint i;
+
+  libsystem = gum_process_get_libc_module ();
+
+  for (i = 0; i != G_N_ELEMENTS (names); i++)
+  {
+    const gchar * name = names[i];
+    ExportSearch search;
+
+    g_assert_cmphex (gum_module_find_export_by_name (libsystem, name), !=, 0);
+
+    search.type = GUM_EXPORT_FUNCTION;
+    search.name = name;
+    search.result = 0;
+
+    gum_module_enumerate_exports (libsystem,
+        process_potential_export_search_result, &search);
+
+    g_assert_cmphex (search.result, !=, 0);
+  }
 }
 
 TESTCASE (darwin_function_range_starts_at_each_text_symbol)
