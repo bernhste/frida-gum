@@ -17,6 +17,12 @@
 #define GUM_DARWIN_MODULE_RESOLVER_LOCK(o) g_mutex_lock (&(o)->mutex)
 #define GUM_DARWIN_MODULE_RESOLVER_UNLOCK(o) g_mutex_unlock (&(o)->mutex)
 
+/*
+ * Bounds chains of EXPORT_SYMBOL_FLAGS_REEXPORT entries. Each hop may rename
+ * the symbol, so these cannot be guarded by tracking visited modules alone.
+ */
+#define GUM_MAX_REEXPORT_DEPTH 32
+
 enum
 {
   PROP_0,
@@ -35,6 +41,17 @@ static GPtrArray * gum_darwin_module_resolver_do_load (
     GumDarwinModuleResolver * self, GError ** error);
 static void gum_darwin_module_resolver_rebuild_indexes (
     GumDarwinModuleResolver * self, GPtrArray * latest_modules);
+static gboolean gum_darwin_module_resolver_find_export_at_depth (
+    GumDarwinModuleResolver * self, GumMachoModule * module,
+    const gchar * symbol, guint depth, GumExportDetails * details);
+static GumMachoModule * gum_darwin_module_resolver_search_reexports (
+    GumDarwinModuleResolver * self, GumMachoModule * module,
+    const gchar * symbol, GHashTable * visited,
+    GumMachoExportDetails * export);
+static gboolean gum_darwin_module_resolver_resolve_export_at_depth (
+    GumDarwinModuleResolver * self, GumMachoModule * module,
+    const GumMachoExportDetails * export, guint depth,
+    GumExportDetails * result);
 static GumModule * gum_darwin_module_resolver_find_module_by_name (
     GumModuleResolver * resolver, const gchar * name);
 static GumAddress gum_darwin_module_resolver_find_dynamic_address (
@@ -474,37 +491,42 @@ gum_darwin_module_resolver_find_export_by_mangled_name (
     const gchar * symbol,
     GumExportDetails * details)
 {
-  GumMachoModule * m;
-  GumMachoExportDetails d;
-  gboolean found;
+  return gum_darwin_module_resolver_find_export_at_depth (self, module, symbol,
+      0, details);
+}
 
-  found = gum_macho_module_resolve_export (module, symbol, &d);
-  if (found)
+static gboolean
+gum_darwin_module_resolver_find_export_at_depth (
+    GumDarwinModuleResolver * self,
+    GumMachoModule * module,
+    const gchar * symbol,
+    guint depth,
+    GumExportDetails * details)
+{
+  GumMachoModule * owner;
+  GumMachoExportDetails d;
+  gboolean success;
+
+  if (depth == GUM_MAX_REEXPORT_DEPTH)
+    return FALSE;
+
+  if (gum_macho_module_resolve_export (module, symbol, &d))
   {
-    m = module;
+    owner = g_object_ref (module);
   }
   else if (gum_macho_module_get_lacks_exports_for_reexports (module))
   {
-    GPtrArray * reexports = module->reexports;
-    guint i;
+    GHashTable * visited;
 
-    for (i = 0; !found && i != reexports->len; i++)
-    {
-      GumMachoModule * reexport;
+    visited = g_hash_table_new_full (NULL, NULL, g_object_unref, NULL);
+    g_hash_table_add (visited, g_object_ref (module));
 
-      reexport = gum_darwin_module_resolver_find_macho_module_by_name (self,
-          g_ptr_array_index (reexports, i));
-      if (reexport != NULL)
-      {
-        found = gum_macho_module_resolve_export (reexport, symbol, &d);
-        if (found)
-          m = reexport;
+    owner = gum_darwin_module_resolver_search_reexports (self, module, symbol,
+        visited, &d);
 
-        g_object_unref (reexport);
-      }
-    }
+    g_hash_table_unref (visited);
 
-    if (!found)
+    if (owner == NULL)
       return FALSE;
   }
   else
@@ -512,7 +534,58 @@ gum_darwin_module_resolver_find_export_by_mangled_name (
     return FALSE;
   }
 
-  return gum_darwin_module_resolver_resolve_export (self, m, &d, details);
+  success = gum_darwin_module_resolver_resolve_export_at_depth (self, owner,
+      &d, depth, details);
+
+  g_object_unref (owner);
+
+  return success;
+}
+
+/*
+ * Searches the libraries re-exported through LC_REEXPORT_DYLIB depth-first,
+ * like dyld does, as e.g. on the iOS Simulator libSystem's symbols may be
+ * several such hops away from it.
+ */
+static GumMachoModule *
+gum_darwin_module_resolver_search_reexports (GumDarwinModuleResolver * self,
+                                             GumMachoModule * module,
+                                             const gchar * symbol,
+                                             GHashTable * visited,
+                                             GumMachoExportDetails * export)
+{
+  GumMachoModule * owner = NULL;
+  GPtrArray * reexports = module->reexports;
+  guint i;
+
+  for (i = 0; owner == NULL && i != reexports->len; i++)
+  {
+    GumMachoModule * reexport;
+
+    reexport = gum_darwin_module_resolver_find_macho_module_by_name (self,
+        g_ptr_array_index (reexports, i));
+    if (reexport == NULL)
+      continue;
+
+    if (!g_hash_table_contains (visited, reexport))
+    {
+      g_hash_table_add (visited, g_object_ref (reexport));
+
+      if (gum_macho_module_resolve_export (reexport, symbol, export))
+      {
+        owner = g_object_ref (reexport);
+      }
+      else if (gum_macho_module_get_lacks_exports_for_reexports (reexport))
+      {
+        owner = gum_darwin_module_resolver_search_reexports (self, reexport,
+            symbol, visited, export);
+      }
+    }
+
+    g_object_unref (reexport);
+  }
+
+  return owner;
 }
 
 gboolean
@@ -520,6 +593,18 @@ gum_darwin_module_resolver_resolve_export (
     GumDarwinModuleResolver * self,
     GumMachoModule * module,
     const GumMachoExportDetails * export,
+    GumExportDetails * result)
+{
+  return gum_darwin_module_resolver_resolve_export_at_depth (self, module,
+      export, 0, result);
+}
+
+static gboolean
+gum_darwin_module_resolver_resolve_export_at_depth (
+    GumDarwinModuleResolver * self,
+    GumMachoModule * module,
+    const GumMachoExportDetails * export,
+    guint depth,
     GumExportDetails * result)
 {
   if ((export->flags & EXPORT_SYMBOL_FLAGS_REEXPORT) != 0)
@@ -548,8 +633,8 @@ gum_darwin_module_resolver_resolve_export (
     }
     else
     {
-      success = gum_darwin_module_resolver_find_export_by_mangled_name (self,
-          target_module, export->reexport_symbol, result);
+      success = gum_darwin_module_resolver_find_export_at_depth (self,
+          target_module, export->reexport_symbol, depth + 1, result);
     }
 
     g_object_unref (target_module);
